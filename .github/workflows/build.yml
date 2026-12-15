@@ -1,0 +1,131 @@
+name: Build and release
+
+# Builds GUDY TRACKER from the private source repo and publishes the Windows
+# exe here, where the app's updater finds it. Runs every 30 minutes (only does
+# work when the source's main branch has new commits) or on demand.
+#
+# Needs one secret: SOURCE_TOKEN, a fine-grained token with read-only
+# "Contents" access to guDy1/gudy-poker-tracker.
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if the source hasn't changed"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_REPO: guDy1/gudy-poker-tracker
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.v.outputs.build }}
+      version: ${{ steps.v.outputs.version }}
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: main
+          fetch-depth: 0
+          path: src
+      - id: v
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          sha="$(git -C src rev-parse HEAD)"
+          last_tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null || true)"
+          last_sha="$(gh release view --repo "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null | sed -n 's/.*source: \([0-9a-f]\{40\}\).*/\1/p' | head -1)"
+          if [ "$sha" = "$last_sha" ] && [ "$FORCE" != "true" ]; then
+            echo "Source unchanged ($sha); nothing to build."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          src_version="$(tr -d '[:space:]' < src/VERSION)"
+          if [ -z "$last_tag" ]; then
+            version="$src_version"
+          else
+            version="$(bash src/scripts/next-version.sh "${last_tag#v}")"
+            # Never go below the version written in the source.
+            if [ "$(printf '%s\n%s\n' "$version" "$src_version" | sort -V | tail -1)" = "$src_version" ] && [ "$src_version" != "$version" ]; then
+              version="$src_version"
+            fi
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          {
+            if [ -n "$last_sha" ] && git -C src cat-file -e "$last_sha" 2>/dev/null; then
+              git -C src log --no-merges --format='- %s' "$last_sha..$sha"
+            else
+              git -C src log --no-merges --format='- %s' -n 20 "$sha"
+            fi
+            echo
+            echo "source: $sha"
+          } > notes.md
+          cat notes.md
+      - if: steps.v.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: notes
+          path: notes.md
+
+  build-windows:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: ${{ needs.check.outputs.sha }}
+      - shell: bash
+        run: echo "${{ needs.check.outputs.version }}" > VERSION
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Output kept short: this repo's logs are public.
+      - run: cargo test --workspace --quiet
+      - run: cargo build --release --quiet
+      - shell: bash
+        run: |
+          mkdir dist
+          cp target/release/gudy-tracker.exe dist/gudy-tracker-windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  publish:
+    needs: [check, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          mv dist/notes.md notes.md
+          gh release create "v${VERSION}" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "GUDY TRACKER v${VERSION}" \
+            --notes-file notes.md \
+            --latest
