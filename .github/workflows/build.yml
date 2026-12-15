@@ -16,6 +16,10 @@ on:
         description: "Build even if the source hasn't changed"
         type: boolean
         default: false
+      version:
+        description: "Use this version number (e.g. 1.27) instead of the next one"
+        type: string
+        default: ""
 
 concurrency:
   group: release
@@ -47,10 +51,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FORCE: ${{ inputs.force }}
+          VERSION_IN: ${{ inputs.version }}
         run: |
           sha="$(git -C src rev-parse HEAD)"
           last_tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null || true)"
-          last_sha="$(gh release view --repo "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null | sed -n 's/.*source: \([0-9a-f]\{40\}\).*/\1/p' | head -1)"
+          last_sha="$(gh release view --repo "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null | sed -n 's/.*source: \([0-9a-f]\{40\}\).*/\1/p' | head -1 || true)"
           if [ "$sha" = "$last_sha" ] && [ "$FORCE" != "true" ]; then
             echo "Source unchanged ($sha); nothing to build."
             echo "build=false" >> "$GITHUB_OUTPUT"
@@ -66,6 +71,7 @@ jobs:
               version="$src_version"
             fi
           fi
+          if [ -n "$VERSION_IN" ]; then version="$VERSION_IN"; fi
           echo "build=true" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
