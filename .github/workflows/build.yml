@@ -1,7 +1,7 @@
 name: Build and release
 
 # Builds GUDY TRACKER from the private source repo and publishes the Windows
-# exe here, where the app's updater finds it. Runs every 30 minutes (only does
+# exe here, where the app's updater finds it. Runs every 5 minutes (only does
 # work when the source's main branch has new commits) or on demand.
 #
 # Needs one secret: SOURCE_TOKEN, a fine-grained token with read-only
@@ -9,7 +9,7 @@ name: Build and release
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       force:
