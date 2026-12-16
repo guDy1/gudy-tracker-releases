@@ -76,7 +76,11 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           {
-            if [ -n "$last_sha" ] && git -C src cat-file -e "$last_sha" 2>/dev/null; then
+            # The source's CHANGELOG.md section for this version, if it has one.
+            section="$(awk -v h="## v${version}" '$0==h{f=1;next} /^## v/{if(f)exit} f' src/CHANGELOG.md 2>/dev/null || true)"
+            if [ -n "$(echo "$section" | tr -d '[:space:]')" ]; then
+              echo "$section"
+            elif [ -n "$last_sha" ] && git -C src cat-file -e "$last_sha" 2>/dev/null; then
               git -C src log --no-merges --format='- %s' "$last_sha..$sha"
             else
               git -C src log --no-merges --format='- %s' -n 20 "$sha"
