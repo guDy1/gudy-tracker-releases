@@ -63,7 +63,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
           last_sha="$(jq -r '[.[] | select(.prerelease and (.tag_name | test("-test\\.[0-9]+$")))]
             | sort_by(.published_at) | last | .body // ""' releases.json \
-            | sed -n 's/.*source: \([0-9a-f]\{40\}\).*/\1/p' | head -1)"
+            | sed -n 's/.*source: \([0-9a-f]\{40\}\).*/\1/p' | tail -1)"
           if [ "$sha" = "$last_sha" ] && [ "$FORCE" != "true" ]; then
             skip "Test branch unchanged ($sha); nothing to build."
           fi
@@ -83,8 +83,9 @@ jobs:
             echo "sha=$sha"
           } >> "$GITHUB_OUTPUT"
 
+          # Reads to the end: stopping early breaks the pipe, which fails the step.
           section="$(git -C src show "$sha:CHANGELOG.md" \
-            | awk -v h="## v${version}" '$0==h{f=1;next} /^## v/{if(f)exit} f')"
+            | awk -v h="## v${version}" '/^## v/{f=($0==h);next} f')"
           {
             echo "Test build, for trying new things. The app for everyday use is the latest release."
             echo
