@@ -1,0 +1,155 @@
+name: Test build
+
+# Builds the test version from the source's `test` branch and publishes it as a
+# prerelease, vX.YY-test.N. "Latest release" never is a prerelease, so the
+# stable app's Update button doesn't see it; the test version's own does.
+#
+# The stable version comes from `main`, in build.yml. Merging `test` into
+# `main` there makes what was tested the next stable version.
+#
+# Needs the same secret as build.yml: SOURCE_TOKEN.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if the test branch hasn't changed"
+        type: boolean
+        default: false
+
+concurrency:
+  group: test-build
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_REPO: guDy1/gudy-poker-tracker
+  # Older test builds are removed, so the releases page stays readable.
+  KEEP: 3
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.v.outputs.build }}
+      version: ${{ steps.v.outputs.version }}
+      number: ${{ steps.v.outputs.number }}
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: main
+          fetch-depth: 0
+          path: src
+      - id: v
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          skip() { echo "$1"; echo "build=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          sha="$(git -C src rev-parse -q --verify refs/remotes/origin/test || true)"
+          [ -n "$sha" ] || skip "There is no test branch."
+          if git -C src merge-base --is-ancestor "$sha" origin/main; then
+            skip "Everything in test is in the stable version."
+          fi
+
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+          last_sha="$(jq -r '[.[] | select(.prerelease and (.tag_name | test("-test\\.[0-9]+$")))]
+            | sort_by(.published_at) | last | .body // ""' releases.json \
+            | sed -n 's/.*source: \([0-9a-f]\{40\}\).*/\1/p' | head -1)"
+          if [ "$sha" = "$last_sha" ] && [ "$FORCE" != "true" ]; then
+            skip "Test branch unchanged ($sha); nothing to build."
+          fi
+
+          # The version that comes after the stable one, or the one written in
+          # the source when that is higher.
+          stable="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
+          next="$(bash src/scripts/next-version.sh "${stable#v}")"
+          written="$(git -C src show "$sha:VERSION" | tr -d '[:space:]')"
+          version="$(printf '%s\n%s\n' "$next" "$written" | sort -V | tail -1)"
+          number="$(jq -r --arg v "v${version}-test." '[.[].tag_name | select(startswith($v))
+            | ltrimstr($v) | tonumber] | (max // 0) + 1' releases.json)"
+          {
+            echo "build=true"
+            echo "version=$version"
+            echo "number=$number"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+
+          section="$(git -C src show "$sha:CHANGELOG.md" \
+            | awk -v h="## v${version}" '$0==h{f=1;next} /^## v/{if(f)exit} f')"
+          {
+            echo "Test build, for trying new things. The app for everyday use is the latest release."
+            echo
+            echo "$section"
+            echo
+            echo "source: $sha"
+          } > notes.md
+          cat notes.md
+      - if: steps.v.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: notes
+          path: notes.md
+
+  build-windows:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: ${{ needs.check.outputs.sha }}
+      - shell: bash
+        run: echo "${{ needs.check.outputs.version }}" > VERSION
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Output kept short: this repo's logs are public.
+      - run: cargo test --workspace --quiet
+      - run: cargo build --release --quiet
+        env:
+          GUDY_TEST_BUILD: ${{ needs.check.outputs.number }}
+      - shell: bash
+        run: |
+          mkdir dist
+          cp target/release/gudy-tracker.exe dist/gudy-tracker-test-windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  publish:
+    needs: [check, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          NUMBER: ${{ needs.check.outputs.number }}
+        run: |
+          mv dist/notes.md notes.md
+          gh release create "v${VERSION}-test.${NUMBER}" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "GUDY TRACKER TEST v${VERSION} test ${NUMBER}" \
+            --notes-file notes.md \
+            --prerelease \
+            --latest=false
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            | jq -r --argjson keep "$KEEP" '[.[] | select(.prerelease and (.tag_name | test("-test\\.[0-9]+$")))]
+              | sort_by(.published_at) | reverse | .[$keep:][].tag_name' \
+            | while read -r tag; do
+                gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+              done
